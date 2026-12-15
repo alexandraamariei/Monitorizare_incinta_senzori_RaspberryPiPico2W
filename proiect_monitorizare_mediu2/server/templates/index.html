@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="ro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monitorizarea mediului în incintă</title>
+<!-- Chart.js: intai copia locala din static/ (merge fara internet), altfel de pe internet -->
+<script src="/static/chart.umd.min.js"></script>
+<script>if (!window.Chart) document.write('<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"><\/script>');</script>
+<style>
+  :root { --bg:#f4f6f8; --card:#fff; --text:#1d2733; --muted:#6b7785; --line:#e3e7ec;
+          --ok:#1f8a5b; --warn:#c77d0a; --bad:#c0392b; --accent:#1f4e79; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family: system-ui, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--text); }
+  header { background:var(--accent); color:#fff; padding:18px 28px; }
+  header h1 { margin:0; font-size:20px; font-weight:600; }
+  header p { margin:4px 0 0; font-size:13px; opacity:.85; }
+  main { max-width:1100px; margin:0 auto; padding:24px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; }
+  .label { font-size:13px; color:var(--muted); margin-bottom:6px; }
+  .value { font-size:30px; font-weight:600; }
+  .unit { font-size:14px; color:var(--muted); font-weight:400; margin-left:4px; }
+  .detail { font-size:13px; color:var(--muted); margin-top:6px; min-height:16px; }
+  .stare { display:inline-block; padding:6px 12px; border-radius:999px; font-weight:600; font-size:15px; }
+  .s-ok { background:#e3f4ec; color:var(--ok); } .s-warn { background:#fdf1dc; color:var(--warn); }
+  .s-bad { background:#fbe5e2; color:var(--bad); } .s-none { background:#eef0f3; color:var(--muted); }
+  .banner { display:none; margin-bottom:16px; padding:12px 16px; border-radius:10px; background:#fbe5e2; color:var(--bad); font-weight:600; }
+  .banner.warn { background:#fdf1dc; color:var(--warn); }
+  h2 { font-size:16px; margin:0 0 12px; }
+  .chart-wrap { position:relative; height:300px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:500; }
+  .muted { color:var(--muted); font-size:13px; }
+  section { margin-top:16px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Monitorizarea mediului în incintă</h1>
+  <p>temperatură · calitatea aerului · prezența apei</p>
+</header>
+<main>
+  <div id="banner" class="banner"></div>
+
+  <div class="grid">
+    <div class="card"><div class="label">Stare generală</div><div><span id="stare" class="stare s-none">fără date</span></div><div class="detail" id="ultima-scurt"></div></div>
+    <div class="card"><div class="label">Temperatură</div><div class="value"><span id="temp">–</span><span class="unit">°C</span></div><div class="detail" id="temp-stare"></div></div>
+    <div class="card"><div class="label">Prezența apei</div><div class="value"><span id="apa">–</span><span class="unit">%</span></div><div class="detail" id="apa-stare"></div></div>
+    <div class="card"><div class="label">Aer: gaz / fum (estimare)</div><div class="value"><span id="ppm">–</span><span class="unit">ppm</span></div><div class="detail" id="gaz-stare"></div></div>
+  </div>
+
+  <section class="card">
+    <h2>Evoluție</h2>
+    <div class="chart-wrap"><canvas id="grafic"></canvas></div>
+    <p class="muted" id="fara-grafic" style="display:none">Graficul nu s-a putut încărca (lipsește Chart.js). Vezi instrucțiunile din README.</p>
+    <p class="muted" id="ultima">Ultima actualizare: –</p>
+  </section>
+
+  <section class="card">
+    <h2>Ultimele măsurători <a href="/api/export.csv" style="float:right;font-size:13px;font-weight:500;color:var(--accent)">Descarcă toate datele (CSV)</a></h2>
+    <table>
+      <thead><tr><th>Timp</th><th>Temp. (°C)</th><th>Apă (%)</th><th>Gaz (ppm)</th><th>Stare</th></tr></thead>
+      <tbody id="tabel"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const REFRESH_MS = 5000;   // cat de des se reincarca datele
+const OFFLINE_S = 60;      // dupa cate secunde fara date afisam "dispozitiv deconectat"
+
+function clasaStare(s) {
+  if (!s) return "s-none";
+  if (s.startsWith("NORMAL")) return "s-ok";
+  if (s.startsWith("ATENTIE")) return "s-warn";
+  return "s-bad";
+}
+const TEXT_STARE = { "NORMAL": "Normal", "ATENTIE": "Atenție", "ALARMA": "Alarmă" };
+const fmt = (v, d = 1) => (v === null || v === undefined) ? "–" : Number(v).toFixed(d);
+
+const grafic = !window.Chart ? null : new Chart(document.getElementById("grafic"), {
+  type: "line",
+  data: { labels: [], datasets: [
+    { label: "Apă (%)", data: [], borderColor: "#2e86c1", backgroundColor: "#2e86c1", yAxisID: "y1", tension: .25, pointRadius: 0 },
+    { label: "Gaz (ppm)", data: [], borderColor: "#c0392b", backgroundColor: "#c0392b", yAxisID: "y", tension: .25, pointRadius: 0 },
+    { label: "Temperatură (°C)", data: [], borderColor: "#e67e22", backgroundColor: "#e67e22", yAxisID: "y1", tension: .25, pointRadius: 0 },
+  ]},
+  options: {
+    responsive: true, maintainAspectRatio: false, animation: false, spanGaps: true,
+    interaction: { mode: "index", intersect: false },
+    scales: {
+      x: { ticks: { maxTicksLimit: 8 } },
+      y:  { position: "left",  title: { display: true, text: "gaz (ppm)" }, beginAtZero: true },
+      y1: { position: "right", title: { display: true, text: "apă (%) · temperatură (°C)" }, min: 0, max: 100, grid: { drawOnChartArea: false } },
+    },
+  },
+});
+
+function arataBanner(text, tip) {
+  const b = document.getElementById("banner");
+  b.textContent = text; b.className = "banner" + (tip === "warn" ? " warn" : ""); b.style.display = "block";
+}
+
+async function actualizeaza() {
+  try {
+    const r = await fetch("/api/date?limita=200");
+    const date = await r.json();
+    if (!date.length) return;
+    const u = date[date.length - 1];
+
+    const el = document.getElementById("stare");
+    el.textContent = TEXT_STARE[u.stare] || u.stare || "–";
+    el.className = "stare " + clasaStare(u.stare);
+    document.getElementById("temp").textContent = fmt(u.temperatura);
+    document.getElementById("temp-stare").textContent = u.temp_stare || "";
+    document.getElementById("apa").textContent = fmt(u.apa_procent);
+    document.getElementById("apa-stare").textContent = u.apa_stare || "";
+    document.getElementById("ppm").textContent = fmt(u.gaz_ppm, 0);
+    document.getElementById("gaz-stare").textContent = u.gaz_stare || "";
+    document.getElementById("ultima").textContent = "Ultima actualizare: " + u.timp;
+    document.getElementById("ultima-scurt").textContent = u.timp.slice(11);
+
+    const vechime = (Date.now() - new Date(u.timp.replace(" ", "T"))) / 1000;
+    if (vechime > OFFLINE_S) {
+      arataBanner("Nu s-au mai primit date de " + Math.round(vechime) + " s – verifică placa și conexiunea Wi-Fi.");
+    } else if (u.stare === "ALARMA" || u.stare === "ATENTIE") {
+      const motive = [];
+      if (u.temp_stare && ["Prea cald", "Prea frig", "Temperatura anormal de ridicata"].includes(u.temp_stare)) motive.push(u.temp_stare);
+      if (u.apa_stare && u.apa_stare !== "Uscat") motive.push(u.apa_stare);
+      if (u.gaz_stare && u.gaz_stare !== "Normal") motive.push(u.gaz_stare);
+      arataBanner((u.stare === "ALARMA" ? "Alarmă: " : "Atenție: ") + (motive.join(" · ") || "verifică senzorii"),
+                  u.stare === "ALARMA" ? "bad" : "warn");
+    } else {
+      document.getElementById("banner").style.display = "none";
+    }
+
+    if (grafic) {
+      grafic.data.labels = date.map(d => d.timp.slice(11));
+      grafic.data.datasets[0].data = date.map(d => d.apa_procent);
+      grafic.data.datasets[1].data = date.map(d => d.gaz_ppm);
+      grafic.data.datasets[2].data = date.map(d => d.temperatura);
+      grafic.update();
+    }
+
+    document.getElementById("tabel").innerHTML = date.slice(-10).reverse().map(d => `
+      <tr><td>${d.timp}</td><td>${fmt(d.temperatura)}</td><td>${fmt(d.apa_procent)}</td><td>${fmt(d.gaz_ppm, 0)}</td>
+      <td><span class="stare ${clasaStare(d.stare)}" style="font-size:12px;padding:3px 8px">${TEXT_STARE[d.stare] || d.stare || "–"}</span></td></tr>`).join("");
+  } catch (e) {
+    console.log("Eroare la citirea datelor", e);
+  }
+}
+
+if (!grafic) document.getElementById("fara-grafic").style.display = "block";
+actualizeaza();
+setInterval(actualizeaza, REFRESH_MS);
+</script>
+</body>
+</html>
